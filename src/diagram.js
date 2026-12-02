@@ -310,6 +310,7 @@ export function setupDiagram(
                 nodeIsBecomingConnected(node);
             }
             node.layerName = newLayer;
+            syncOwnerGroup(node);
         },
         linkDisconnected: (node) => {
             const newLayer = getLayerName(node);
@@ -317,6 +318,7 @@ export function setupDiagram(
                 nodeIsBecomingUnconnected(node);
             }
             node.layerName = newLayer;
+            syncOwnerGroup(node);
         },
 
         // hide the expand/collapse button when not selected or hovered
@@ -330,25 +332,42 @@ export function setupDiagram(
             (node.findObject('SHAPE') ?? {}).opacity = 0.6;
         }
     }).add(
-        new go.Panel("Auto", { name: 'BODY' }).add(
+        // Frame: when a claimed function is unconnected (and so not in an author group), the
+        // padding around BODY is tinted with the owner's color, like a miniature group.
+        new go.Panel("Auto", { name: 'OWNER_FRAME' }).add(
             new go.Shape('RoundedRectangle', {
-                name: 'SHAPE',
-                strokeWidth: 2,
-                opacity: 0.6,
-                cursor: 'crosshair',
-                portId: '',
-                fromLinkable: true, fromLinkableSelfNode: true, fromLinkableDuplicates: false,
-                toLinkable: true, toLinkableSelfNode: true, toLinkableDuplicates: false,
+                name: 'OWNER_BACK',
+                parameter1: 8,
+                strokeWidth: 0,
+                visible: false,
+                pickable: false,
+                shadowVisible: false,
             })
                 .theme('fill', 'bg-none')
-                .themeData('fill', 'testable', null, (t, o) => t ? 'bg-testable' : `bg-${o.part.data.io || 'none'}`)
-                .themeData('fill', 'io', null, (io, o) => o.part.data.testable ? 'bg-testable' : `bg-${io || 'none'}`)
-                .themeData('stroke', 'problems', null, strokeColor2)
-                .themeData('stroke', 'linkProblems', null, strokeColor2)
-                .bind('fromLinkable', 'readOnly', (ro) => !isCallsOutOfRO(ro))
-                .bind('cursor', 'readOnly', (ro) => isCallsOutOfRO(ro) ? 'pointer' : 'crosshair')
-                .bind('toLinkable', 'readOnly', (ro) => !isCallsIntoRO(ro)),
-            makeNameEditor(model, options)
+                .themeData('fill', 'owner', null, (name) => {
+                    const index = (model.modelData.get('authors')?.toJSON() || []).indexOf(name);
+                    return index === -1 ? 'bg-none' : `group-${index % diagram.themeManager.maxGroup + 1}`;
+                }),
+            new go.Panel("Auto", { name: 'BODY', margin: 5 }).add(
+                new go.Shape('RoundedRectangle', {
+                    name: 'SHAPE',
+                    strokeWidth: 2,
+                    opacity: 0.6,
+                    cursor: 'crosshair',
+                    portId: '',
+                    fromLinkable: true, fromLinkableSelfNode: true, fromLinkableDuplicates: false,
+                    toLinkable: true, toLinkableSelfNode: true, toLinkableDuplicates: false,
+                })
+                    .theme('fill', 'bg-none')
+                    .themeData('fill', 'testable', null, (t, o) => t ? 'bg-testable' : `bg-${o.part.data.io || 'none'}`)
+                    .themeData('fill', 'io', null, (io, o) => o.part.data.testable ? 'bg-testable' : `bg-${io || 'none'}`)
+                    .themeData('stroke', 'problems', null, strokeColor2)
+                    .themeData('stroke', 'linkProblems', null, strokeColor2)
+                    .bind('fromLinkable', 'readOnly', (ro) => !isCallsOutOfRO(ro))
+                    .bind('cursor', 'readOnly', (ro) => isCallsOutOfRO(ro) ? 'pointer' : 'crosshair')
+                    .bind('toLinkable', 'readOnly', (ro) => !isCallsIntoRO(ro)),
+                makeNameEditor(model, options)
+            ),
         ),
     )
     .bind('isLayoutPositioned', 'layerName', (ln) => ln !== 'Unconnected')
@@ -581,16 +600,40 @@ export function setupDiagram(
             diagram.model.removeNodeData(group.data);
         }
     }
-    function setGroup(node, group) {
-        if (group) {
-            // ensure the owner group exists and add this node to it
-            if (!diagram.findNodeForKey(group)) {
-                diagram.model.addNodeData({ key: group, isGroup: true });
+    function ownerOf(node) {
+        if (!options.canClaimFuncs) { return undefined; }
+        const owner = node.data?.owner?.toString()?.trim();
+        return owner || undefined;
+    }
+    /**
+     * Put the node in its owner's author group, but only while it is connected to the graph.
+     * Unconnected nodes live in a viewport-aligned layer, so keeping them in a group would
+     * stretch the group (and the document bounds) across the screen; they get an owner
+     * badge instead.
+     */
+    function syncOwnerGroup(node) {
+        if (!node || !node.diagram || !node.data || node.data.isGroup) { return; }
+        const owner = ownerOf(node);
+        const wanted = node.layerName === 'Unconnected' ? undefined : owner;
+        const oldGroup = node.containingGroup;
+        if ((oldGroup?.data.key) !== wanted) {
+            const oldGroupWasOnlyThisNode = oldGroup && oldGroup.memberParts.count === 1;
+            if (wanted) {
+                // ensure the owner group exists and add this node to it
+                if (!diagram.findNodeForKey(wanted)) {
+                    diagram.model.addNodeData({ key: wanted, isGroup: true });
+                }
+                diagram.model.setGroupKeyForNodeData(node.data, wanted);
+            } else {
+                diagram.model.setGroupKeyForNodeData(node.data, undefined);
             }
-            diagram.model.setGroupKeyForNodeData(node.data, group);
-        } else {
-            diagram.model.setGroupKeyForNodeData(node.data, undefined);
+            if (oldGroupWasOnlyThisNode) { diagram.model.removeNodeData(oldGroup.data); }
         }
+        updateOwnerBadge(node);
+    }
+    function updateOwnerBadge(node) {
+        const back = node.findObject('OWNER_BACK');
+        if (back) { back.visible = Boolean(ownerOf(node)) && !node.containingGroup; }
     }
     /** Debounced safety net: heal GoJS drift vs Yjs without a full rebuild. */
     function scheduleReconcile() {
@@ -651,9 +694,7 @@ export function setupDiagram(
                     } else {
                         nodeIsBecomingConnected(node);
                     }
-                    if (options.canClaimFuncs && data.owner) {
-                        setGroup(node, data.owner);
-                    }
+                    syncOwnerGroup(node);
                     changed = true;
                 } else {
                     const syncProps = ['io', 'name', 'testable', 'params', 'returns'];
@@ -712,6 +753,7 @@ export function setupDiagram(
     model.addListener('synced', () => { scheduleReconcile(); });
     model.addModelDataListener('authors', (_, newValue) => {
         diagram.findTopLevelGroups().each(group => group.updateTargetBindings('key'));
+        diagram.nodes.each(node => { if (!node.data?.isGroup) { node.updateTargetBindings('owner'); } });
     });
     model.addFuncAddListener((key, data, local) => {
         if (!('name' in data) || isBlankFunctionName(data.name)) { data.name = 'function'; }
@@ -732,9 +774,7 @@ export function setupDiagram(
             } else {
                 nodeIsBecomingConnected(node);
             }
-            if (options.canClaimFuncs && data.owner) {
-                setGroup(diagram.findNodeForKey(key), data.owner);
-            }
+            syncOwnerGroup(diagram.findNodeForKey(key));
             // Only the client that added the function should select/open it.
             if (model.synced && local) {
                 diagram.select(diagram.findNodeForKey(key));
@@ -793,9 +833,8 @@ export function setupDiagram(
                 diagram.model.setDataProperty(node.data, 'readOnly', effectiveNodeReadOnly(newValue, key));
                 changed = true;
             } else if (property === 'owner' && options.canClaimFuncs) {
-                newValue = newValue?.toString()?.trim();
-                maybeRemoveGroup(node);
-                setGroup(node, newValue);
+                diagram.model.setDataProperty(node.data, 'owner', newValue?.toString()?.trim() || undefined);
+                syncOwnerGroup(node);
             } else if (property === 'sequence') {
                 diagram.model.setDataProperty(node.data, property, newValue);
                 if (!resequencing) { scheduleRelayoutDigraph(diagram); }
