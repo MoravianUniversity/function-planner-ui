@@ -1,0 +1,1 @@
+import{t as e}from"./function-planner-DgijMj7l.js";window.addEventListener(`DOMContentLoaded`,()=>{e(`planner`,`call-graph`,{callGraphOnly:!0})});
